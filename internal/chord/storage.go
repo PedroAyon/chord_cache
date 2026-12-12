@@ -7,10 +7,21 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+
+	pb "chord/gen/chordpb"
 )
 
-// Storage keeps one file per KeyID under dir, named by the hex KeyID.
-type Storage struct{ dir string }
+var (
+	ErrFileExists   = errors.New("file already exists")
+	ErrFileNotFound = errors.New("file not found")
+)
+
+// Storage keeps the files a node owns, one per KeyID, named by the KeyID in hex.
+type Storage struct {
+	dir     string
+	writeMu sync.Mutex // makes the existence check and the write of WriteFile atomic
+}
 
 func NewStorage(dir string) (*Storage, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -21,14 +32,27 @@ func NewStorage(dir string) (*Storage, error) {
 
 func (s *Storage) path(key *big.Int) string { return filepath.Join(s.dir, IDHex(key)) }
 
-func (s *Storage) Put(key *big.Int, data []byte) error {
-	tmp, err := os.CreateTemp(s.dir, "put-*.tmp")
+// WriteFile replaces the file atomically (write to a temporary file, then rename),
+// so a concurrent read sees either the old or the new content.
+func (s *Storage) WriteFile(key *big.Int, data []byte, mode pb.WriteMode) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	_, err := os.Stat(s.path(key))
+	exists := err == nil
+	if mode == pb.WriteMode_CREATE_ONLY && exists {
+		return ErrFileExists
+	}
+	if mode == pb.WriteMode_UPDATE_ONLY && !exists {
+		return ErrFileNotFound
+	}
+
+	tmp, err := os.CreateTemp(s.dir, "*.tmp")
 	if err != nil {
 		return err
 	}
 	_, err = tmp.Write(data)
-	if cerr := tmp.Close(); err == nil {
-		err = cerr
+	if closeErr := tmp.Close(); err == nil {
+		err = closeErr
 	}
 	if err != nil {
 		os.Remove(tmp.Name())
@@ -37,18 +61,18 @@ func (s *Storage) Put(key *big.Int, data []byte) error {
 	return os.Rename(tmp.Name(), s.path(key))
 }
 
-func (s *Storage) Get(key *big.Int) ([]byte, bool, error) {
+func (s *Storage) ReadFile(key *big.Int) ([]byte, error) {
 	data, err := os.ReadFile(s.path(key))
 	if errors.Is(err, os.ErrNotExist) {
-		return nil, false, nil
+		return nil, ErrFileNotFound
 	}
-	return data, err == nil, err
+	return data, err
 }
 
-func (s *Storage) Delete(key *big.Int) error {
+func (s *Storage) DeleteFile(key *big.Int) error {
 	err := os.Remove(s.path(key))
 	if errors.Is(err, os.ErrNotExist) {
-		return nil
+		return ErrFileNotFound
 	}
 	return err
 }
@@ -58,16 +82,14 @@ func (s *Storage) Keys() ([]*big.Int, error) {
 	if err != nil {
 		return nil, err
 	}
-	keys := make([]*big.Int, 0, len(entries))
-	for _, e := range entries {
-		if e.IsDir() || strings.HasSuffix(e.Name(), ".tmp") {
+	var keys []*big.Int
+	for _, entry := range entries {
+		if strings.HasSuffix(entry.Name(), ".tmp") {
 			continue
 		}
-		raw, err := hex.DecodeString(e.Name())
-		if err != nil {
-			continue
+		if raw, err := hex.DecodeString(entry.Name()); err == nil {
+			keys = append(keys, IDFromBytes(raw))
 		}
-		keys = append(keys, new(big.Int).SetBytes(raw))
 	}
 	return keys, nil
 }

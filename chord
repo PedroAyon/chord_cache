@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Runs the Chord CLI in a container on the ring's network, with the current directory
+# mounted, so relative paths work as usual:
+#   ./chord upload file.txt
+#   ./chord download file.txt
+set -euo pipefail
+project_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+exec docker compose --progress quiet --file "$project_dir/docker-compose.yml" run --rm --no-TTY \
+  --env RUN_AS="$(id -u):$(id -g)" --volume "$PWD:/host" --workdir /host \
+  chord-cli "$@"

@@ -1,65 +1,62 @@
 package chord
 
 import (
+	"errors"
+	"fmt"
+	"maps"
 	"math/big"
+	"slices"
+	"strings"
 	"sync/atomic"
-	"time"
-
-	"github.com/maypok86/otter"
 )
 
-// Cache maps a KeyID to the address of the node that was responsible for it.
+type CacheStore interface {
+	Get(key string) (string, bool)
+	Set(key, value string)
+	Delete(key string)
+	Size() int
+}
+
 type Cache struct {
-	enabled      bool
-	store        otter.Cache[string, string]
+	store        CacheStore
+	capacity     int
 	hits, misses atomic.Int64
 }
 
-func NewCache(enabled bool, capacity int, ttl time.Duration) (*Cache, error) {
-	c := &Cache{enabled: enabled}
-	if !enabled {
-		return c, nil
+var cachePolicies = map[string]func(capacity int) (CacheStore, error){
+	"lru":  NewLRUCacheStore,
+	"fifo": NewFIFOCacheStore,
+}
+
+// NoCache is the cache name that makes GetFile skip caching.
+const NoCache = "none"
+
+func ListCachePolicies() []string { return slices.Sorted(maps.Keys(cachePolicies)) }
+
+var ErrUnknownCachePolicy = errors.New("unknown cache policy")
+
+func unknownPolicyError(policy string) error {
+	return fmt.Errorf("%w %q (valid: %s)", ErrUnknownCachePolicy, policy, strings.Join(ListCachePolicies(), ", "))
+}
+
+func NewCacheStore(policy string, capacity int) (CacheStore, error) {
+	newStore, ok := cachePolicies[policy]
+	if !ok {
+		return nil, unknownPolicyError(policy)
 	}
-	store, err := otter.MustBuilder[string, string](capacity).WithTTL(ttl).Build()
+	return newStore(capacity)
+}
+
+func NewCache(policy string, capacity int) (*Cache, error) {
+	store, err := NewCacheStore(policy, capacity)
 	if err != nil {
 		return nil, err
 	}
-	c.store = store
-	return c, nil
+	return &Cache{store: store, capacity: capacity}, nil
 }
 
-func (c *Cache) Enabled() bool { return c.enabled }
+func (c *Cache) Get(key *big.Int) (string, bool) { return c.store.Get(string(IDBytes(key))) }
 
-func (c *Cache) Get(key *big.Int) (string, bool) {
-	return c.store.Get(string(IDBytes(key)))
-}
+func (c *Cache) Set(key *big.Int, ownerAddr string) { c.store.Set(string(IDBytes(key)), ownerAddr) }
 
-func (c *Cache) Set(key *big.Int, ownerAddr string) {
-	c.store.Set(string(IDBytes(key)), ownerAddr)
-}
-
-func (c *Cache) Delete(key *big.Int) {
-	c.store.Delete(string(IDBytes(key)))
-}
-
-func (c *Cache) Size() int {
-	if !c.enabled {
-		return 0
-	}
-	return c.store.Size()
-}
-
-// Flush clears all entries and resets hit/miss counters.
-func (c *Cache) Flush() {
-	if c.enabled {
-		c.store.Clear()
-	}
-	c.hits.Store(0)
-	c.misses.Store(0)
-}
-
-func (c *Cache) Close() {
-	if c.enabled {
-		c.store.Close()
-	}
-}
+func (c *Cache) Delete(key *big.Int) { c.store.Delete(string(IDBytes(key))) }

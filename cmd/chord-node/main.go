@@ -2,7 +2,7 @@ package main
 
 import (
 	"context"
-	"log/slog"
+	"fmt"
 	"net"
 	"os"
 	"os/signal"
@@ -10,61 +10,46 @@ import (
 	"syscall"
 	"time"
 
-	"google.golang.org/grpc"
-
 	"chord/internal/chord"
-	"chord/internal/logging"
 )
 
 func main() {
-	log := logging.New()
-	cfg := loadConfig()
-	bootstrap := os.Getenv("BOOTSTRAP_ADDR")
-
-	node, err := chord.NewNode(cfg, log)
-	if err != nil {
-		log.Error("node init failed", "err", err)
-		os.Exit(1)
+	config := chord.Config{
+		Addr:                     advertiseAddr(envOr("PORT", "7000")),
+		DataDir:                  envOr("DATA_DIR", "/var/lib/chord/data"),
+		DefaultCache:             envOr("CACHE_POLICY", "lru"),
+		CacheCapacity:            envInt("CACHE_CAPACITY", 10000),
+		RPCTimeout:               envDuration("RPC_TIMEOUT", 3*time.Second),
+		StabilizeInterval:        envDuration("STABILIZE_INTERVAL", 200*time.Millisecond),
+		FixFingersInterval:       envDuration("FIX_FINGERS_INTERVAL", 50*time.Millisecond),
+		CheckPredecessorInterval: envDuration("CHECK_PREDECESSOR_INTERVAL", time.Second),
 	}
+	node, err := chord.NewNode(config)
+	exitOnError("node init failed", err)
 	defer node.Close()
 
-	lis, err := net.Listen("tcp", ":"+getenv("PORT", "7000"))
-	if err != nil {
-		log.Error("listen failed", "err", err)
-		os.Exit(1)
-	}
-	var opts []grpc.ServerOption
-	if node.Debug() {
-		opts = append(opts, grpc.UnaryInterceptor(chord.ServerTraceInterceptor()))
-	}
-	srv := grpc.NewServer(opts...)
-	chord.Register(srv, node)
-	go srv.Serve(lis)
-
-	log.Info("node started", "component", "node", "addr", cfg.Addr, "cache_enabled", cfg.CacheEnabled, "bootstrap", bootstrap)
+	listener, err := net.Listen("tcp", ":"+envOr("PORT", "7000"))
+	exitOnError("listen failed", err)
+	grpcServer := chord.NewGRPCServer(node)
+	go grpcServer.Serve(listener)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-
-	if bootstrap == "" {
-		node.Create()
-	} else if err := joinWithRetry(ctx, node, bootstrap, log); err != nil {
-		log.Error("join failed", "err", err)
-		os.Exit(1)
+	if bootstrap := os.Getenv("BOOTSTRAP_ADDR"); bootstrap != "" {
+		exitOnError("join failed", joinWithRetry(ctx, node, bootstrap))
 	}
 	node.Start(ctx)
-
 	<-ctx.Done()
-	srv.GracefulStop()
+	grpcServer.GracefulStop()
 }
 
-func joinWithRetry(ctx context.Context, node *chord.Node, bootstrap string, log *slog.Logger) error {
+// joinWithRetry retries for a minute, because the bootstrap node may still be starting.
+func joinWithRetry(ctx context.Context, node *chord.Node, bootstrap string) error {
 	var err error
-	for i := range 60 {
+	for range 60 {
 		if err = node.Join(ctx, bootstrap); err == nil {
 			return nil
 		}
-		log.Warn("join attempt failed", "component", "node", "attempt", i+1, "err", err)
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -74,50 +59,44 @@ func joinWithRetry(ctx context.Context, node *chord.Node, bootstrap string, log 
 	return err
 }
 
-func loadConfig() chord.Config {
-	return chord.Config{
-		Addr:                     advertiseAddr(getenv("PORT", "7000")),
-		DataDir:                  getenv("DATA_DIR", "/var/lib/chord/data"),
-		CacheEnabled:             getenv("CACHE_ENABLED", "true") == "true",
-		CacheCapacity:            getenvInt("CACHE_CAPACITY", 10000),
-		CacheTTL:                 getenvDuration("CACHE_TTL", 20*time.Second),
-		RPCTimeout:               getenvDuration("RPC_TIMEOUT", 3*time.Second),
-		StabilizeInterval:        getenvDuration("STABILIZE_INTERVAL", 200*time.Millisecond),
-		FixFingersInterval:       getenvDuration("FIX_FINGERS_INTERVAL", 50*time.Millisecond),
-		CheckPredecessorInterval: getenvDuration("CHECK_PREDECESSOR_INTERVAL", time.Second),
-	}
-}
-
+// advertiseAddr is the address other nodes use to reach this one; its hash is the NodeID.
 func advertiseAddr(port string) string {
-	if v := os.Getenv("ADVERTISE_ADDR"); v != "" {
-		return v
+	if addr := os.Getenv("ADVERTISE_ADDR"); addr != "" {
+		return addr
 	}
-	addrs, _ := net.InterfaceAddrs()
-	for _, a := range addrs {
-		if ipn, ok := a.(*net.IPNet); ok && !ipn.IP.IsLoopback() && ipn.IP.To4() != nil {
-			return net.JoinHostPort(ipn.IP.String(), port)
+	interfaceAddrs, _ := net.InterfaceAddrs()
+	for _, interfaceAddr := range interfaceAddrs {
+		if ipNet, ok := interfaceAddr.(*net.IPNet); ok && !ipNet.IP.IsLoopback() && ipNet.IP.To4() != nil {
+			return net.JoinHostPort(ipNet.IP.String(), port)
 		}
 	}
 	return net.JoinHostPort("127.0.0.1", port)
 }
 
-func getenv(key, def string) string {
-	if v := os.Getenv(key); v != "" {
-		return v
+func exitOnError(message string, err error) {
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%s: %v\n", message, err)
+		os.Exit(1)
 	}
-	return def
 }
 
-func getenvInt(key string, def int) int {
-	if v, err := strconv.Atoi(os.Getenv(key)); err == nil {
-		return v
+func envOr(key, fallback string) string {
+	if value := os.Getenv(key); value != "" {
+		return value
 	}
-	return def
+	return fallback
 }
 
-func getenvDuration(key string, def time.Duration) time.Duration {
-	if v, err := time.ParseDuration(os.Getenv(key)); err == nil {
-		return v
+func envInt(key string, fallback int) int {
+	if value, err := strconv.Atoi(os.Getenv(key)); err == nil {
+		return value
 	}
-	return def
+	return fallback
+}
+
+func envDuration(key string, fallback time.Duration) time.Duration {
+	if value, err := time.ParseDuration(os.Getenv(key)); err == nil {
+		return value
+	}
+	return fallback
 }

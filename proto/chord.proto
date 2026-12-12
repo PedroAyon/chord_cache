@@ -4,6 +4,28 @@ package chord;
 
 option go_package = "chord/gen/chordpb";
 
+// Calls between nodes.
+service RingService {
+  rpc FindSuccessor(FindSuccessorRequest) returns (FindSuccessorResponse);
+  rpc GetPredecessor(Empty) returns (NodeInfo); // empty NodeInfo when there is none
+  rpc Notify(NodeInfo) returns (Empty);
+  rpc Ping(Empty) returns (Empty);
+  rpc TransferFiles(NodeInfo) returns (stream StoredFile); // files a joining node now owns
+  rpc WriteLocal(WriteLocalRequest) returns (Empty);
+  rpc ReadLocal(FileKey) returns (ReadLocalResponse);
+  rpc DeleteLocal(FileKey) returns (Empty);
+}
+
+// Calls from clients.
+service FileService {
+  rpc CreateFile(WriteFileRequest) returns (FileResponse); // fails with ALREADY_EXISTS
+  rpc UpdateFile(WriteFileRequest) returns (FileResponse); // fails with NOT_FOUND
+  rpc GetFile(GetFileRequest) returns (FileResponse);
+  rpc DeleteFile(FileName) returns (FileResponse);
+  rpc GetNodeState(Empty) returns (NodeState);
+  rpc ResetCaches(ResetCachesRequest) returns (Empty);
+}
+
 message Empty {}
 
 message NodeInfo {
@@ -11,104 +33,81 @@ message NodeInfo {
   string addr = 2;
 }
 
-// Internal ring operations between nodes.
-service RingService {
-  rpc FindSuccessor(FindSuccessorRequest) returns (FindSuccessorResponse);
-  rpc GetPredecessor(Empty) returns (GetPredecessorResponse);
-  rpc Notify(NotifyRequest) returns (Empty);
-  rpc Ping(Empty) returns (Empty);
-  rpc TransferKeys(TransferKeysRequest) returns (stream FileRecord);
-  rpc StoreLocal(StoreLocalRequest) returns (Empty);
-  rpc FetchLocal(FetchLocalRequest) returns (FetchLocalResponse);
-}
-
-// Client and control operations.
-service FileService {
-  rpc PutFile(PutFileRequest) returns (PutFileResponse);
-  rpc GetFile(GetFileRequest) returns (GetFileResponse);
-  rpc GetNodeState(Empty) returns (NodeState);
-  rpc FlushCache(Empty) returns (Empty);
-}
-
 message FindSuccessorRequest {
   bytes key_id = 1;
-  int32 hop_count = 2;
+  int32 hops = 2;
 }
 
 message FindSuccessorResponse {
   NodeInfo successor = 1;
-  repeated string path = 2; // hex NodeIDs of nodes that handled the lookup, in order
+  int32 hops = 2;
 }
 
-message GetPredecessorResponse {
-  bool has_predecessor = 1;
-  NodeInfo predecessor = 2;
-}
-
-message NotifyRequest {
-  NodeInfo node = 1;
-}
-
-message TransferKeysRequest {
-  NodeInfo new_node = 1;
-}
-
-message FileRecord {
+message StoredFile {
   bytes key_id = 1;
   bytes data = 2;
 }
 
-message StoreLocalRequest {
+enum WriteMode {
+  OVERWRITE = 0;
+  CREATE_ONLY = 1;
+  UPDATE_ONLY = 2;
+}
+
+message WriteLocalRequest {
   bytes key_id = 1;
   bytes data = 2;
+  WriteMode mode = 3;
 }
 
-message FetchLocalRequest {
+message FileKey {
   bytes key_id = 1;
 }
 
-message FetchLocalResponse {
-  bool responsible = 1;
+message ReadLocalResponse {
+  bool responsible = 1; // false when the key is outside (predecessor, self]
   bool found = 2;
   bytes data = 3;
 }
 
-message PutFileRequest {
+message FileName {
   string name = 1;
-  bytes data = 2;
 }
 
-message PutFileResponse {
-  NodeInfo owner = 1;
-  int32 hop_count = 2;
-  repeated string path = 3;
-  int64 elapsed_ns = 4;
+message WriteFileRequest {
+  string name = 1;
+  bytes data = 2;
 }
 
 message GetFileRequest {
   string name = 1;
-  bool bypass_cache = 2;
+  string cache = 2; // "" = the node's CACHE_POLICY, "none" = skip the cache, or a policy name
 }
 
-message GetFileResponse {
-  bool found = 1;
-  bytes data = 2;
-  NodeInfo owner = 3;
-  int32 hop_count = 4;
-  repeated string path = 5;
-  bool from_cache = 6;
-  int64 elapsed_ns = 7;
-  string trace_id = 8; // set only when the node runs with LOG_LEVEL=DEBUG
+message FileResponse {
+  NodeInfo owner = 1;
+  int32 hops = 2; // overlay forwards of the lookup; 0 on a cache hit
+  bool from_cache = 3;
+  bytes data = 4; // only for GetFile
 }
 
 message NodeState {
   NodeInfo self = 1;
-  bool has_predecessor = 2;
-  NodeInfo predecessor = 3;
-  NodeInfo successor = 4;
-  int64 file_count = 5;
-  bool cache_enabled = 6;
-  int64 cache_hits = 7;
-  int64 cache_misses = 8;
-  int64 cache_size = 9;
+  NodeInfo predecessor = 2; // unset when unknown
+  NodeInfo successor = 3;
+  int64 file_count = 4;
+  string default_cache = 5;
+  repeated CacheStats caches = 6; // one per policy, sorted by name
+}
+
+message CacheStats {
+  string policy = 1;
+  int64 capacity = 2;
+  int64 size = 3;
+  int64 hits = 4;
+  int64 misses = 5;
+}
+
+message ResetCachesRequest {
+  int32 capacity = 1; // <= 0 keeps the current capacity
 }

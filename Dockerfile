@@ -4,28 +4,25 @@ RUN apt-get update && apt-get install -y --no-install-recommends protobuf-compil
 RUN go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.35.1 \
     && go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.5.1
 WORKDIR /src
-COPY go.mod ./
+COPY go.mod go.sum ./
 COPY proto ./proto
-RUN mkdir -p gen/chordpb && protoc \
-    --go_out=. --go_opt=module=chord \
-    --go-grpc_out=. --go-grpc_opt=module=chord \
-    proto/chord.proto
+RUN mkdir -p gen/chordpb \
+    && protoc --go_out=. --go_opt=module=chord --go-grpc_out=. --go-grpc_opt=module=chord proto/chord.proto
 COPY cmd ./cmd
 COPY internal ./internal
-RUN go mod tidy
-RUN go test ./internal/chord/... \
+RUN go mod tidy \
+    && go test ./internal/... \
     && CGO_ENABLED=0 go build -o /out/chord-node ./cmd/chord-node \
-    && CGO_ENABLED=0 go build -o /out/chord-cli ./cmd/chord-cli \
-    && CGO_ENABLED=0 go build -o /out/datagen ./cmd/datagen
+    && CGO_ENABLED=0 go build -o /out/chord-cli ./cmd/chord-cli
 
 FROM alpine:3.20 AS node
-RUN apk add --no-cache iproute2-tc # installs the Linux Traffic Control (tc) utility
-COPY --from=build /out/chord-node /usr/local/bin/chord-node
-COPY docker/node_latency_entrypoint.sh /entrypoint.sh
-EXPOSE 7000
-ENTRYPOINT ["/entrypoint.sh"]
+RUN apk add --no-cache iproute2-tc
+COPY --from=build /out/chord-node /usr/local/bin/
+COPY docker/netem.sh /usr/local/bin/
+ENTRYPOINT ["netem.sh", "chord-node"]
 
 FROM alpine:3.20 AS cli
-COPY --from=build /out/chord-cli /out/datagen /usr/local/bin/
-WORKDIR /work
-ENTRYPOINT ["chord-cli"]
+RUN apk add --no-cache iproute2-tc su-exec
+COPY --from=build /out/chord-cli /usr/local/bin/
+COPY docker/netem.sh /usr/local/bin/
+ENTRYPOINT ["netem.sh", "chord-cli"]

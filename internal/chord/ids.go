@@ -4,83 +4,54 @@ import (
 	"crypto/sha1"
 	"encoding/hex"
 	"math/big"
-	"unsafe"
 )
 
-const (
-	M       = 160
-	idBytes = M / 8
-)
+// idBits is m in the Chord paper: IDs are SHA-1 hashes, so the ring has 2^160 positions.
+const idBits = 160
 
-var (
-	ringSize    = new(big.Int).Lsh(big.NewInt(1), M)
-	powersOfTwo [M]*big.Int
-)
+var ringSize = new(big.Int).Lsh(big.NewInt(1), idBits)
 
-func init() {
-	for i := range M {
-		powersOfTwo[i] = new(big.Int).Lsh(big.NewInt(1), uint(i))
-	}
-}
-
+// HashID maps a node address or a file name to its position on the ring.
 func HashID(s string) *big.Int {
-	// Zero-copy conversion; sha1.Sum does not retain or mutate the slice.
-	b := unsafe.Slice(unsafe.StringData(s), len(s))
-	sum := sha1.Sum(b)
+	sum := sha1.Sum([]byte(s))
 	return new(big.Int).SetBytes(sum[:])
 }
 
-func IDBytes(id *big.Int) []byte {
-	b := make([]byte, idBytes)
-	id.FillBytes(b)
-	return b
-}
+func IDBytes(id *big.Int) []byte { return id.FillBytes(make([]byte, idBits/8)) }
 
 func IDFromBytes(b []byte) *big.Int { return new(big.Int).SetBytes(b) }
 
-func IDHex(id *big.Int) string {
-	// Stack-allocate the 20-byte buffer instead of calling IDBytes(id).
-	var b [idBytes]byte
-	id.FillBytes(b[:])
-	return hex.EncodeToString(b[:])
-}
+func IDHex(id *big.Int) string { return hex.EncodeToString(IDBytes(id)) }
 
-func ShortHex(b []byte) string {
-	if len(b) > 4 {
-		b = b[:4]
-	}
-	return hex.EncodeToString(b)
-}
+// ShortHex returns the first 4 bytes of an ID in hex, for display.
+func ShortHex(id []byte) string { return hex.EncodeToString(id[:min(len(id), 4)]) }
 
-// inOpen reports whether x lies in the circular interval (a, b).
-func inOpen(x, a, b *big.Int) bool {
-	switch a.Cmp(b) {
+// inOpen reports whether x lies in the circular interval (from, to).
+func inOpen(x, from, to *big.Int) bool {
+	switch from.Cmp(to) {
 	case -1:
-		return x.Cmp(a) > 0 && x.Cmp(b) < 0
+		return x.Cmp(from) > 0 && x.Cmp(to) < 0
 	case 1:
-		return x.Cmp(a) > 0 || x.Cmp(b) < 0
+		return x.Cmp(from) > 0 || x.Cmp(to) < 0
 	default:
-		return x.Cmp(a) != 0
+		return x.Cmp(from) != 0
 	}
 }
 
-// inHalfOpen reports whether x lies in the circular interval (a, b].
-func inHalfOpen(x, a, b *big.Int) bool {
-	// Inline the switch to avoid calling x.Cmp(b) twice on misses.
-	switch a.Cmp(b) {
+// inHalfOpen reports whether x lies in the circular interval (from, to].
+func inHalfOpen(x, from, to *big.Int) bool {
+	switch from.Cmp(to) {
 	case -1:
-		return x.Cmp(a) > 0 && x.Cmp(b) <= 0
+		return x.Cmp(from) > 0 && x.Cmp(to) <= 0
 	case 1:
-		return x.Cmp(a) > 0 || x.Cmp(b) <= 0
+		return x.Cmp(from) > 0 || x.Cmp(to) <= 0
 	default:
 		return true
 	}
 }
 
-// fingerStart returns (n + 2^i) mod 2^M for a zero-based finger index i (0 <= i < M).
-func fingerStart(n *big.Int, i int) *big.Int {
-	s := new(big.Int).Add(n, powersOfTwo[i])
-	// Assuming 0 <= n < 2^M and 0 <= i < M, their sum is strictly less than 2^(M+1).
-	// Clearing bit M performs mod 2^M in O(1) without big.Int division.
-	return s.SetBit(s, M, 0)
+// fingerStart returns (id + 2^i) mod 2^m, the first ID covered by finger i.
+func fingerStart(id *big.Int, i int) *big.Int {
+	start := new(big.Int).Lsh(big.NewInt(1), uint(i))
+	return start.Add(start, id).Mod(start, ringSize)
 }

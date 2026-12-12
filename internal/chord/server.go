@@ -2,6 +2,7 @@ package chord
 
 import (
 	"context"
+	"errors"
 	"math/big"
 
 	"google.golang.org/grpc"
@@ -11,145 +12,163 @@ import (
 	pb "chord/gen/chordpb"
 )
 
+// Server exposes a Node over gRPC: RingService to other nodes, FileService to clients.
 type Server struct {
 	pb.UnimplementedRingServiceServer
 	pb.UnimplementedFileServiceServer
-	n *Node
+	node *Node
 }
 
-func Register(s *grpc.Server, n *Node) {
-	srv := &Server{n: n}
-	pb.RegisterRingServiceServer(s, srv)
-	pb.RegisterFileServiceServer(s, srv)
+func NewGRPCServer(node *Node) *grpc.Server {
+	grpcServer := grpc.NewServer(grpc.MaxRecvMsgSize(MaxMessageSize), grpc.MaxSendMsgSize(MaxMessageSize))
+	server := &Server{node: node}
+	pb.RegisterRingServiceServer(grpcServer, server)
+	pb.RegisterFileServiceServer(grpcServer, server)
+	return grpcServer
 }
 
-func unavailable(err error) error { return status.Error(codes.Unavailable, err.Error()) }
+// toStatus turns an error into a gRPC status. Errors that already carry a status (for
+// example, from a call to the owner node) keep it.
+func toStatus(err error) error {
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, ErrFileNotFound):
+		return status.Error(codes.NotFound, err.Error())
+	case errors.Is(err, ErrFileExists):
+		return status.Error(codes.AlreadyExists, err.Error())
+	case errors.Is(err, ErrUnknownCachePolicy):
+		return status.Error(codes.InvalidArgument, err.Error())
+	}
+	if _, ok := status.FromError(err); ok {
+		return err
+	}
+	return status.Error(codes.Unavailable, err.Error())
+}
 
 // RingService
 
 func (s *Server) FindSuccessor(ctx context.Context, req *pb.FindSuccessorRequest) (*pb.FindSuccessorResponse, error) {
-	successor, path, err := s.n.FindSuccessor(ctx, IDFromBytes(req.KeyId), int(req.HopCount))
+	successor, hops, err := s.node.FindSuccessor(ctx, IDFromBytes(req.KeyId), int(req.Hops))
 	if err != nil {
-		return nil, unavailable(err)
+		return nil, toStatus(err)
 	}
-	return &pb.FindSuccessorResponse{Successor: successor.pb(), Path: path}, nil
+	return &pb.FindSuccessorResponse{Successor: successor.toPB(), Hops: int32(hops)}, nil
 }
 
-func (s *Server) GetPredecessor(ctx context.Context, _ *pb.Empty) (*pb.GetPredecessorResponse, error) {
-	p := s.n.predecessor()
-	if p == nil {
-		return &pb.GetPredecessorResponse{}, nil
+func (s *Server) GetPredecessor(context.Context, *pb.Empty) (*pb.NodeInfo, error) {
+	if predecessor := s.node.getPredecessor(); predecessor != nil {
+		return predecessor.toPB(), nil
 	}
-	return &pb.GetPredecessorResponse{HasPredecessor: true, Predecessor: p.pb()}, nil
+	return &pb.NodeInfo{}, nil
 }
 
-func (s *Server) Notify(ctx context.Context, req *pb.NotifyRequest) (*pb.Empty, error) {
-	s.n.notify(refFromPB(req.Node))
+func (s *Server) Notify(_ context.Context, candidate *pb.NodeInfo) (*pb.Empty, error) {
+	s.node.notify(nodeRefFromPB(candidate))
 	return &pb.Empty{}, nil
 }
 
-func (s *Server) Ping(ctx context.Context, _ *pb.Empty) (*pb.Empty, error) {
-	return &pb.Empty{}, nil
-}
+func (s *Server) Ping(context.Context, *pb.Empty) (*pb.Empty, error) { return &pb.Empty{}, nil }
 
-// TransferKeys streams every stored file that no longer belongs here once new_node
-// has joined as our predecessor, i.e. keys outside (new_node, self], then deletes them.
-func (s *Server) TransferKeys(req *pb.TransferKeysRequest, stream pb.RingService_TransferKeysServer) error {
-	n := s.n
-	newNode := refFromPB(req.NewNode)
-	keys, err := n.store.Keys()
+// TransferFiles hands a joining node, which becomes this node's predecessor, the files
+// outside (joining node, self], then deletes them here.
+func (s *Server) TransferFiles(joining *pb.NodeInfo, stream pb.RingService_TransferFilesServer) error {
+	storage := s.node.storage
+	keys, err := storage.Keys()
 	if err != nil {
-		return status.Error(codes.Internal, err.Error())
+		return toStatus(err)
 	}
-	var moved []*big.Int
-	for _, k := range keys {
-		if inHalfOpen(k, newNode.ID, n.self.ID) {
+	joiningID := IDFromBytes(joining.Id)
+	var transferred []*big.Int
+	for _, key := range keys {
+		if inHalfOpen(key, joiningID, s.node.self.ID) {
 			continue
 		}
-		data, found, err := n.store.Get(k)
+		data, err := storage.ReadFile(key)
 		if err != nil {
-			return status.Error(codes.Internal, err.Error())
+			return toStatus(err)
 		}
-		if !found {
-			continue
-		}
-		if err := stream.Send(&pb.FileRecord{KeyId: IDBytes(k), Data: data}); err != nil {
+		if err := stream.Send(&pb.StoredFile{KeyId: IDBytes(key), Data: data}); err != nil {
 			return err
 		}
-		moved = append(moved, k)
+		transferred = append(transferred, key)
 	}
-	for _, k := range moved {
-		n.store.Delete(k)
+	for _, key := range transferred {
+		storage.DeleteFile(key)
 	}
-	n.log.Info("keys transferred", "component", "ring", "to", newNode.Addr, "count", len(moved))
 	return nil
 }
 
-func (s *Server) StoreLocal(ctx context.Context, req *pb.StoreLocalRequest) (*pb.Empty, error) {
-	if err := s.n.store.Put(IDFromBytes(req.KeyId), req.Data); err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
-	}
-	return &pb.Empty{}, nil
+func (s *Server) WriteLocal(_ context.Context, req *pb.WriteLocalRequest) (*pb.Empty, error) {
+	return &pb.Empty{}, toStatus(s.node.storage.WriteFile(IDFromBytes(req.KeyId), req.Data, req.Mode))
 }
 
-func (s *Server) FetchLocal(ctx context.Context, req *pb.FetchLocalRequest) (*pb.FetchLocalResponse, error) {
-	r, err := s.n.fetchLocal(IDFromBytes(req.KeyId))
-	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
-	}
-	return &pb.FetchLocalResponse{Responsible: r.responsible, Found: r.found, Data: r.data}, nil
+func (s *Server) ReadLocal(_ context.Context, req *pb.FileKey) (*pb.ReadLocalResponse, error) {
+	resp, err := s.node.readLocal(IDFromBytes(req.KeyId))
+	return resp, toStatus(err)
+}
+
+func (s *Server) DeleteLocal(_ context.Context, req *pb.FileKey) (*pb.Empty, error) {
+	return &pb.Empty{}, toStatus(s.node.storage.DeleteFile(IDFromBytes(req.KeyId)))
 }
 
 // FileService
 
-func (s *Server) PutFile(ctx context.Context, req *pb.PutFileRequest) (*pb.PutFileResponse, error) {
-	r, err := s.n.PutFile(ctx, req.Name, req.Data)
+func fileResponse(result FileResult, err error) (*pb.FileResponse, error) {
 	if err != nil {
-		return nil, unavailable(err)
+		return nil, toStatus(err)
 	}
-	return &pb.PutFileResponse{Owner: r.Owner.pb(), HopCount: int32(len(r.Path) - 1), Path: r.Path, ElapsedNs: r.Elapsed.Nanoseconds()}, nil
+	return &pb.FileResponse{Owner: result.Owner.toPB(), Hops: int32(result.Hops), FromCache: result.FromCache, Data: result.Data}, nil
 }
 
-func (s *Server) GetFile(ctx context.Context, req *pb.GetFileRequest) (*pb.GetFileResponse, error) {
-	r, err := s.n.GetFile(ctx, req.Name, req.BypassCache)
-	if err != nil {
-		return nil, unavailable(err)
-	}
-	return &pb.GetFileResponse{
-		Found:     r.Found,
-		Data:      r.Data,
-		Owner:     r.Owner.pb(),
-		HopCount:  int32(len(r.Path) - 1),
-		Path:      r.Path,
-		FromCache: r.FromCache,
-		ElapsedNs: r.Elapsed.Nanoseconds(),
-		TraceId:   TraceID(ctx),
-	}, nil
+func (s *Server) CreateFile(ctx context.Context, req *pb.WriteFileRequest) (*pb.FileResponse, error) {
+	return fileResponse(s.node.WriteFile(ctx, req.Name, req.Data, pb.WriteMode_CREATE_ONLY))
 }
 
-func (s *Server) GetNodeState(ctx context.Context, _ *pb.Empty) (*pb.NodeState, error) {
-	n := s.n
-	keys, err := n.store.Keys()
+func (s *Server) UpdateFile(ctx context.Context, req *pb.WriteFileRequest) (*pb.FileResponse, error) {
+	return fileResponse(s.node.WriteFile(ctx, req.Name, req.Data, pb.WriteMode_UPDATE_ONLY))
+}
+
+func (s *Server) GetFile(ctx context.Context, req *pb.GetFileRequest) (*pb.FileResponse, error) {
+	return fileResponse(s.node.GetFile(ctx, req.Name, req.Cache))
+}
+
+func (s *Server) DeleteFile(ctx context.Context, req *pb.FileName) (*pb.FileResponse, error) {
+	return fileResponse(s.node.DeleteFile(ctx, req.Name))
+}
+
+func (s *Server) GetNodeState(context.Context, *pb.Empty) (*pb.NodeState, error) {
+	node := s.node
+	keys, err := node.storage.Keys()
 	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, toStatus(err)
 	}
-	st := &pb.NodeState{
-		Self:         n.self.pb(),
-		Successor:    n.successor().pb(),
+	state := &pb.NodeState{
+		Self:         node.self.toPB(),
+		Successor:    node.getSuccessor().toPB(),
 		FileCount:    int64(len(keys)),
-		CacheEnabled: n.cache.Enabled(),
-		CacheHits:    n.cache.hits.Load(),
-		CacheMisses:  n.cache.misses.Load(),
-		CacheSize:    int64(n.cache.Size()),
+		DefaultCache: node.config.DefaultCache,
 	}
-	if p := n.predecessor(); p != nil {
-		st.HasPredecessor = true
-		st.Predecessor = p.pb()
+	if predecessor := node.getPredecessor(); predecessor != nil {
+		state.Predecessor = predecessor.toPB()
 	}
-	return st, nil
+	caches := *node.caches.Load()
+	for _, policy := range ListCachePolicies() {
+		cache := caches[policy]
+		state.Caches = append(state.Caches, &pb.CacheStats{
+			Policy:   policy,
+			Capacity: int64(cache.capacity),
+			Size:     int64(cache.store.Size()),
+			Hits:     cache.hits.Load(),
+			Misses:   cache.misses.Load(),
+		})
+	}
+	return state, nil
 }
 
-func (s *Server) FlushCache(ctx context.Context, _ *pb.Empty) (*pb.Empty, error) {
-	s.n.cache.Flush()
+func (s *Server) ResetCaches(_ context.Context, req *pb.ResetCachesRequest) (*pb.Empty, error) {
+	if err := s.node.ResetCaches(int(req.Capacity)); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
 	return &pb.Empty{}, nil
 }

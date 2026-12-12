@@ -4,89 +4,92 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"sort"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
-
 	pb "chord/gen/chordpb"
+	"chord/internal/chord"
 )
 
-// Conns caches one FileService client per node address.
-type Conns struct {
-	mu      sync.Mutex
-	conns   map[string]*grpc.ClientConn
-	clients map[string]pb.FileServiceClient
+// Client sends FileService calls to the ring's nodes, reusing one connection per node.
+type Client struct {
+	EntryNode string // address that receives requests unless another node is named
+	conns     *chord.ConnPool
 }
 
-func New() *Conns {
-	return &Conns{conns: map[string]*grpc.ClientConn{}, clients: map[string]pb.FileServiceClient{}}
-}
+func New(entryNode string) *Client { return &Client{EntryNode: entryNode, conns: chord.NewConnPool()} }
 
-func (c *Conns) File(addr string) (pb.FileServiceClient, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if cl, ok := c.clients[addr]; ok {
-		return cl, nil
-	}
-	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+func (c *Client) Close() { c.conns.Close() }
+
+func (c *Client) Node(addr string) (pb.FileServiceClient, error) {
+	conn, err := c.conns.Conn(addr)
 	if err != nil {
 		return nil, err
 	}
-	c.conns[addr] = conn
-	cl := pb.NewFileServiceClient(conn)
-	c.clients[addr] = cl
-	return cl, nil
+	return pb.NewFileServiceClient(conn), nil
 }
 
-func (c *Conns) Close() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	for _, conn := range c.conns {
-		conn.Close()
-	}
-}
+func (c *Client) Entry() (pb.FileServiceClient, error) { return c.Node(c.EntryNode) }
 
-// WalkRing follows successor pointers from start and returns every node's state,
-// ordered by NodeID.
-func WalkRing(ctx context.Context, c *Conns, start string) ([]*pb.NodeState, error) {
-	var states []*pb.NodeState
-	seen := map[string]bool{}
-	addr := start
-	for {
-		cl, err := c.File(addr)
+// Ring follows successor pointers from the entry node and returns every node's state,
+// sorted by NodeID.
+func (c *Client) Ring(ctx context.Context) ([]*pb.NodeState, error) {
+	var nodes []*pb.NodeState
+	visited := map[string]bool{}
+	for addr := c.EntryNode; ; {
+		node, err := c.Node(addr)
 		if err != nil {
 			return nil, err
 		}
-		cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		st, err := cl.GetNodeState(cctx, &pb.Empty{})
+		callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		state, err := node.GetNodeState(callCtx, &pb.Empty{})
 		cancel()
 		if err != nil {
 			return nil, fmt.Errorf("node %s: %w", addr, err)
 		}
-		// Key on the node's own address: the entry address may be a DNS name.
-		if seen[st.Self.Addr] {
+		// The entry address may be a DNS name, so compare the node's own address.
+		if visited[state.Self.Addr] {
 			break
 		}
-		seen[st.Self.Addr] = true
-		states = append(states, st)
-		addr = st.Successor.Addr
+		visited[state.Self.Addr] = true
+		nodes = append(nodes, state)
+		addr = state.Successor.Addr
 	}
-	sort.Slice(states, func(i, j int) bool { return bytes.Compare(states[i].Self.Id, states[j].Self.Id) < 0 })
-	return states, nil
+	slices.SortFunc(nodes, func(a, b *pb.NodeState) int { return bytes.Compare(a.Self.Id, b.Self.Id) })
+	return nodes, nil
 }
 
-func FlushAll(ctx context.Context, c *Conns, nodes []*pb.NodeState) error {
-	for _, n := range nodes {
-		cl, err := c.File(n.Self.Addr)
+// ResetCaches empties every cache of every node. A capacity <= 0 keeps the current one.
+func (c *Client) ResetCaches(ctx context.Context, capacity int) (int, error) {
+	nodes, err := c.Ring(ctx)
+	if err != nil {
+		return 0, err
+	}
+	for _, state := range nodes {
+		node, err := c.Node(state.Self.Addr)
 		if err != nil {
-			return err
+			return 0, err
 		}
-		if _, err := cl.FlushCache(ctx, &pb.Empty{}); err != nil {
-			return fmt.Errorf("flush %s: %w", n.Self.Addr, err)
+		if _, err := node.ResetCaches(ctx, &pb.ResetCachesRequest{Capacity: int32(capacity)}); err != nil {
+			return 0, fmt.Errorf("reset caches on %s: %w", state.Self.Addr, err)
 		}
 	}
-	return nil
+	return len(nodes), nil
+}
+
+// ForEach calls work(i) for every i in [0, n) from a fixed number of workers. Indices are
+// handed out in order, so the order of the calls is kept as far as the concurrency allows.
+func ForEach(workers, n int, work func(i int)) {
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() {
+			for i := int(next.Add(1) - 1); i < n; i = int(next.Add(1) - 1) {
+				work(i)
+			}
+		})
+	}
+	wg.Wait()
 }

@@ -6,9 +6,9 @@ import (
 )
 
 func TestIntervals(t *testing.T) {
-	b := big.NewInt
+	id := big.NewInt
 	cases := []struct {
-		x, a, b        int64
+		x, from, to    int64
 		open, halfOpen bool
 	}{
 		{5, 1, 10, true, true},
@@ -22,18 +22,18 @@ func TestIntervals(t *testing.T) {
 		{4, 4, 4, false, true},
 	}
 	for _, c := range cases {
-		if got := inOpen(b(c.x), b(c.a), b(c.b)); got != c.open {
-			t.Errorf("inOpen(%d,%d,%d)=%v want %v", c.x, c.a, c.b, got, c.open)
+		if got := inOpen(id(c.x), id(c.from), id(c.to)); got != c.open {
+			t.Errorf("inOpen(%d, %d, %d) = %v, want %v", c.x, c.from, c.to, got, c.open)
 		}
-		if got := inHalfOpen(b(c.x), b(c.a), b(c.b)); got != c.halfOpen {
-			t.Errorf("inHalfOpen(%d,%d,%d)=%v want %v", c.x, c.a, c.b, got, c.halfOpen)
+		if got := inHalfOpen(id(c.x), id(c.from), id(c.to)); got != c.halfOpen {
+			t.Errorf("inHalfOpen(%d, %d, %d) = %v, want %v", c.x, c.from, c.to, got, c.halfOpen)
 		}
 	}
 }
 
 func TestFingerStartWraps(t *testing.T) {
-	maxIndex := new(big.Int).Sub(ringSize, big.NewInt(1))
-	if got := fingerStart(maxIndex, 0); got.Sign() != 0 {
-		t.Errorf("expected wrap to 0, got %v", got)
+	lastID := new(big.Int).Sub(ringSize, big.NewInt(1))
+	if got := fingerStart(lastID, 0); got.Sign() != 0 {
+		t.Errorf("fingerStart(2^m - 1, 0) = %v, want 0", got)
 	}
 }
